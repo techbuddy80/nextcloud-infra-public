@@ -1,0 +1,247 @@
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+  redis_password:
+    file: ./secrets/redis_password.txt
+  nc_admin_password:
+    file: ./secrets/nc_admin_password.txt
+  cloudflare_tunnel_token:
+    file: ./secrets/cloudflare_tunnel_token.txt
+
+networks:
+  nextcloud_net:
+    driver: bridge
+
+volumes:
+  nextcloud_html:
+  caddy_data:
+  caddy_config_data:
+
+services:
+
+  # ---------------------------------------------------------------------
+  # PostgreSQL — Nextcloud's metadata/database store.
+  # Bind-mounted to the ZFS dataset designed for appdata (small recordsize).
+  # ---------------------------------------------------------------------
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+    mem_limit: 1.5g
+    cpus: 2
+    networks:
+      - nextcloud_net
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - ${DB_DIR}:/var/lib/postgresql/data
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ---------------------------------------------------------------------
+  # Redis — distributed cache + transactional file-locking backend.
+  # Bind-mounted alongside Postgres on the appdata dataset.
+  # ---------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 768m
+    cpus: 1
+    networks:
+      - nextcloud_net
+    secrets:
+      - redis_password
+    volumes:
+      - ${REDIS_DIR}:/data
+      - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    entrypoint: >
+      sh -c 'redis-server /usr/local/etc/redis/redis.conf --requirepass "$$(cat /run/secrets/redis_password)"'
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$(cat /run/secrets/redis_password)\" ping | grep -q PONG"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ---------------------------------------------------------------------
+  # Nextcloud application (PHP-FPM) — no bundled web server; Caddy fronts it.
+  # ---------------------------------------------------------------------
+  app:
+    image: nextcloud:29-fpm-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+    mem_limit: 2.5g
+    cpus: 3
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - nextcloud_net
+    environment:
+      TZ: ${TZ}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      POSTGRES_HOST: db
+      REDIS_HOST: ${REDIS_HOST}
+      REDIS_HOST_PORT: ${REDIS_HOST_PORT}
+      REDIS_HOST_PASSWORD_FILE: /run/secrets/redis_password
+      NEXTCLOUD_ADMIN_USER: ${NEXTCLOUD_ADMIN_USER}
+      NEXTCLOUD_ADMIN_PASSWORD_FILE: /run/secrets/nc_admin_password
+      NEXTCLOUD_TRUSTED_DOMAINS: ${NC_DOMAIN}
+      OVERWRITEPROTOCOL: https
+      OVERWRITECLIURL: https://${NC_DOMAIN}
+      TRUSTED_PROXIES: 172.16.0.0/12
+    secrets:
+      - db_password
+      - redis_password
+      - nc_admin_password
+    volumes:
+      - nextcloud_html:/var/www/html
+      - ${DATA_DIR}:/var/www/html/data
+      - ./nextcloud-config/apcu.config.php:/var/www/html/config/apcu.config.php:ro
+      - ./nextcloud-config/nc-tuning.config.php:/var/www/html/config/nc-tuning.config.php:ro
+      - ./php/uploads.ini:/usr/local/etc/php/conf.d/zz-uploads.ini:ro
+      - ./php/opcache.ini:/usr/local/etc/php/conf.d/zz-opcache.ini:ro
+      - ./php/www.conf:/usr/local/etc/php-fpm.d/zz-www.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'php-fpm: master process' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ---------------------------------------------------------------------
+  # Cron — system cron replacement (occ system:cron every 5 min) plus
+  # hourly preview pre-generation. Shares the app's code + data volumes.
+  # ---------------------------------------------------------------------
+  cron:
+    image: nextcloud:29-fpm-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: 1
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - nextcloud_net
+    environment:
+      TZ: ${TZ}
+    entrypoint: ["/bin/sh", "/scripts/cron-entrypoint.sh"]
+    volumes:
+      - nextcloud_html:/var/www/html
+      - ${DATA_DIR}:/var/www/html/data
+      - ./scripts/cron-entrypoint.sh:/scripts/cron-entrypoint.sh:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ---------------------------------------------------------------------
+  # Caddy — reverse proxy / web server terminating the internal hop.
+  # Serves Nextcloud's static files directly and proxies PHP to app:9000.
+  # ---------------------------------------------------------------------
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    mem_limit: 256m
+    cpus: 1
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - nextcloud_net
+    environment:
+      NC_DOMAIN: ${NC_DOMAIN}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - nextcloud_html:/var/www/html:ro
+      - caddy_data:/data
+      - caddy_config_data:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ---------------------------------------------------------------------
+  # Cloudflare Tunnel connector — dedicated tunnel for this stack only,
+  # separate from the ramdockprd tunnel used by dockerprd's containers.
+  # ---------------------------------------------------------------------
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    cpus: 0.5
+    depends_on:
+      - caddy
+    networks:
+      - nextcloud_net
+    entrypoint: >
+      sh -c 'cloudflared tunnel --no-autoupdate run --token "$$(cat /run/secrets/cloudflare_tunnel_token)"'
+    secrets:
+      - cloudflare_tunnel_token
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

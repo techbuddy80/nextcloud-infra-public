@@ -1,0 +1,48 @@
+{
+	# This hop (Caddy <-> cloudflared) never leaves the docker network —
+	# Cloudflare terminates the public-facing TLS at its edge. The internal
+	# cert here is self-signed on purpose; the tunnel connects with TLS
+	# verification relaxed for this specific internal hop.
+	auto_https disable_redirects
+}
+
+https://{$NC_DOMAIN}:443 {
+	tls internal
+
+	root * /var/www/html
+	php_fastcgi app:9000
+	file_server
+
+	header {
+		Strict-Transport-Security "max-age=15768000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "no-referrer"
+		X-Robots-Tag "none"
+		X-XSS-Protection "1; mode=block"
+		-Server
+	}
+
+	# Standard Nextcloud well-known redirects
+	redir /.well-known/carddav /remote.php/dav 301
+	redir /.well-known/caldav /remote.php/dav 301
+	redir /.well-known/webfinger /index.php/.well-known/webfinger 301
+	redir /.well-known/nodeinfo /index.php/.well-known/nodeinfo 301
+
+	# Block access to sensitive internal paths
+	@forbidden {
+		path /.htaccess
+		path /data/*
+		path /config/*
+		path /db_structure
+		path /.git/*
+	}
+	respond @forbidden 404
+
+	encode gzip zstd
+
+	log {
+		output file /var/log/caddy/access.log
+		format json
+	}
+}
